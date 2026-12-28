@@ -1,4 +1,8 @@
 const STORAGE_KEY = 'emmanuel_workspace_v1';
+const OUTBOX_KEY = 'emmanuel_workspace_outbox_v1';
+const SUPABASE_CONFIG_KEY = 'emmanuel_workspace_supabase_config_v1';
+const SUPABASE_SESSION_KEY = 'emmanuel_workspace_supabase_session_v1';
+const SYNC_INTERVAL_MS = 3 * 60 * 1000;
 
 const DEFAULT_STATE = {
   profile: { name: 'Kibet Emmanuel', role: 'Admin • Product Manager', email: 'emmanuel@workspace.local' },
@@ -47,6 +51,9 @@ let searchQuery = '';
 let charts = {};
 let timerInterval = null;
 let timerSeconds = 0;
+let syncInProgress = false;
+let outboxReadable = true;
+let syncErrorMessage = '';
 
 function loadState() {
   try {
@@ -66,6 +73,11 @@ function loadState() {
 
 function saveState() {
   localStorage.setItem(STORAGE_KEY, JSON.stringify(state));
+  try {
+    queueSync();
+  } catch (error) {
+    reportSyncError(error, 'Saving the sync queue');
+  }
 }
 
 function logAudit(action) {
@@ -80,6 +92,245 @@ function logAudit(action) {
 
 function uid(prefix) {
   return prefix + '_' + Date.now().toString(36) + Math.random().toString(36).slice(2, 6);
+}
+
+function loadOutbox() {
+  const raw = localStorage.getItem(OUTBOX_KEY);
+  if (!raw) return [];
+  try {
+    const queue = JSON.parse(raw);
+    if (!Array.isArray(queue) || queue.some(item =>
+      !item || typeof item.id !== 'string' || typeof item.updatedAt !== 'string' ||
+      item.synced !== false || !item.payload || typeof item.payload !== 'object'
+    )) {
+      throw new Error('The saved outbox has an invalid format');
+    }
+    return queue;
+  } catch (error) {
+    outboxReadable = false;
+    reportSyncError(error, 'Reading the sync queue');
+    return [];
+  }
+}
+
+function saveOutbox(queue) {
+  localStorage.setItem(OUTBOX_KEY, JSON.stringify(queue));
+  updateSyncStatus();
+}
+
+function loadSyncConfig() {
+  const raw = localStorage.getItem(SUPABASE_CONFIG_KEY);
+  if (!raw) return { projectUrl: '', anonKey: '' };
+  try {
+    const config = JSON.parse(raw);
+    return {
+      projectUrl: String(config.projectUrl || ''),
+      anonKey: String(config.anonKey || '')
+    };
+  } catch (error) {
+    reportSyncError(error, 'Reading Supabase settings');
+    return { projectUrl: '', anonKey: '' };
+  }
+}
+
+function loadSyncSession() {
+  const raw = localStorage.getItem(SUPABASE_SESSION_KEY);
+  if (!raw) return null;
+  try {
+    const session = JSON.parse(raw);
+    return session && session.access_token && session.user && session.user.id ? session : null;
+  } catch (error) {
+    reportSyncError(error, 'Reading the sign-in session');
+    return null;
+  }
+}
+
+function queueSync(reason = 'state_update') {
+  if (!outboxReadable) return;
+  const queue = loadOutbox();
+  if (!outboxReadable) return;
+  const entry = {
+    id: uid('sync'),
+    reason,
+    updatedAt: new Date().toISOString(),
+    synced: false,
+    payload: structuredClone(state)
+  };
+  saveOutbox([...queue, entry].filter(item => item.synced === false).slice(-1));
+  if (navigator.onLine) void flushOutbox();
+}
+
+function hasWorkspaceData(workspace = state) {
+  return ['projects', 'tasks', 'facilities', 'structures', 'events', 'team', 'documents', 'timeLogs']
+    .some(key => Array.isArray(workspace[key]) && workspace[key].length > 0);
+}
+
+function isSecureAppOrigin() {
+  return location.protocol === 'https:' ||
+    (location.protocol === 'http:' && ['localhost', '127.0.0.1', '::1'].includes(location.hostname));
+}
+
+function getSyncStatusMessage() {
+  if (syncErrorMessage) return syncErrorMessage;
+  const pendingCount = loadOutbox().length;
+  if (!isSecureAppOrigin()) return `Local storage is active. Cloud sync and offline app caching require HTTPS. ${pendingCount} pending change(s).`;
+  if (!navigator.onLine) return `Offline. Changes are saved locally; ${pendingCount} waiting to sync.`;
+  const config = loadSyncConfig();
+  if (!config.projectUrl || !config.anonKey) return `Local storage is active. Configure Supabase to sync ${pendingCount} pending change(s) across devices.`;
+  const session = loadSyncSession();
+  if (!session) return `Supabase is configured. Sign in to sync ${pendingCount} pending change(s).`;
+  return `Signed in as ${session.user.email || 'your account'}. ${pendingCount} pending change(s).`;
+}
+
+function updateSyncStatus() {
+  const status = document.getElementById('syncStatus');
+  if (status) status.textContent = getSyncStatusMessage();
+}
+
+function reportSyncError(error, source) {
+  const detail = error instanceof Error ? error.message : String(error);
+  syncErrorMessage = `${source} failed: ${detail}. Pending data is retained.`;
+  console.error(syncErrorMessage, error);
+  updateSyncStatus();
+}
+
+async function supabaseRequest(path, options = {}) {
+  const config = options.config || loadSyncConfig();
+  if (!config.projectUrl || !config.anonKey) throw new Error('Supabase project URL and public key are required');
+  const headers = {
+    apikey: config.anonKey,
+    'Content-Type': 'application/json'
+  };
+  if (options.session && options.session.access_token) {
+    headers.Authorization = `Bearer ${options.session.access_token}`;
+  }
+  if (options.prefer) headers.Prefer = options.prefer;
+  const response = await fetch(`${config.projectUrl}${path}`, {
+    method: options.method || 'GET',
+    headers,
+    body: options.body ? JSON.stringify(options.body) : undefined
+  });
+  const raw = await response.text();
+  let result = null;
+  if (raw) {
+    try {
+      result = JSON.parse(raw);
+    } catch (error) {
+      if (response.ok) throw new Error('Supabase returned an unreadable response');
+      result = { message: raw.slice(0, 300) };
+    }
+  }
+  if (!response.ok) {
+    const error = new Error(result?.message || result?.msg || result?.error_description || `Supabase request failed (${response.status})`);
+    error.status = response.status;
+    throw error;
+  }
+  return result;
+}
+
+async function refreshSyncSession(config, session) {
+  if (!session.expires_at || session.expires_at * 1000 > Date.now() + 60000) return session;
+  if (!session.refresh_token) throw new Error('Your sign-in expired. Sign in again to resume syncing.');
+  const refreshed = await supabaseRequest('/auth/v1/token?grant_type=refresh_token', {
+    method: 'POST',
+    config,
+    body: { refresh_token: session.refresh_token }
+  });
+  if (!refreshed.access_token || !refreshed.refresh_token || !refreshed.user) {
+    throw new Error('Supabase did not return a refreshed sign-in session');
+  }
+  const updated = {
+    ...refreshed,
+    expires_at: refreshed.expires_at || Math.floor(Date.now() / 1000) + (refreshed.expires_in || 3600)
+  };
+  localStorage.setItem(SUPABASE_SESSION_KEY, JSON.stringify(updated));
+  return updated;
+}
+
+function applyRemoteSnapshot(snapshot) {
+  if (!snapshot || !snapshot.state || typeof snapshot.state !== 'object' || Array.isArray(snapshot.state)) {
+    throw new Error('The cloud workspace snapshot is invalid');
+  }
+  state = {
+    ...structuredClone(DEFAULT_STATE),
+    ...snapshot.state,
+    activeView: state.activeView,
+    profile: { ...DEFAULT_STATE.profile, ...(snapshot.state.profile || {}) },
+    admin: { ...DEFAULT_STATE.admin, ...(snapshot.state.admin || {}) },
+    lastSyncedAt: snapshot.updated_at
+  };
+  localStorage.setItem(STORAGE_KEY, JSON.stringify(state));
+  renderNav();
+  renderCurrentView();
+}
+
+async function flushOutbox() {
+  if (syncInProgress || !navigator.onLine) {
+    updateSyncStatus();
+    return;
+  }
+  const config = loadSyncConfig();
+  const savedSession = loadSyncSession();
+  if (!config.projectUrl || !config.anonKey || !savedSession) {
+    updateSyncStatus();
+    return;
+  }
+  syncInProgress = true;
+  try {
+    if (!outboxReadable) throw new Error('The local sync queue is unreadable; export a backup before resetting it');
+    const session = await refreshSyncSession(config, savedSession);
+    const remoteRows = await supabaseRequest(
+      `/rest/v1/workspace_snapshots?select=state,updated_at&user_id=eq.${encodeURIComponent(session.user.id)}&limit=1`,
+      { config, session }
+    );
+    const remote = Array.isArray(remoteRows) ? remoteRows[0] : null;
+    const queue = loadOutbox();
+    const latest = queue.length ? queue[queue.length - 1] : null;
+
+    if (latest && remote) {
+      const remoteTime = Date.parse(remote.updated_at);
+      const localTime = Date.parse(latest.updatedAt);
+      if (!Number.isFinite(localTime)) throw new Error('The queued update timestamp is invalid');
+      if (Number.isFinite(remoteTime) && remoteTime > localTime) {
+        applyRemoteSnapshot(remote);
+        saveOutbox([]);
+        syncErrorMessage = '';
+        showToast('A newer cloud workspace replaced the pending local snapshot');
+        return;
+      }
+    }
+
+    if (latest) {
+      const savedRows = await supabaseRequest('/rest/v1/workspace_snapshots?on_conflict=user_id', {
+        method: 'POST',
+        config,
+        session,
+        prefer: 'resolution=merge-duplicates,return=representation',
+        body: { user_id: session.user.id, state: latest.payload }
+      });
+      const savedSnapshot = Array.isArray(savedRows) ? savedRows[0] : null;
+      if (!savedSnapshot || !savedSnapshot.updated_at) {
+        throw new Error('Supabase did not confirm that the workspace was saved');
+      }
+      state.lastSyncedAt = savedSnapshot.updated_at;
+      localStorage.setItem(STORAGE_KEY, JSON.stringify(state));
+      saveOutbox(loadOutbox().filter(item => item.id !== latest.id));
+      syncErrorMessage = '';
+      showToast('Workspace synced to the cloud');
+    } else if (remote && (!state.lastSyncedAt || remote.updated_at > state.lastSyncedAt)) {
+      applyRemoteSnapshot(remote);
+      syncErrorMessage = '';
+      showToast('Workspace updated from the cloud');
+    } else {
+      syncErrorMessage = '';
+    }
+  } catch (error) {
+    if (error.status === 401) localStorage.removeItem(SUPABASE_SESSION_KEY);
+    reportSyncError(error, 'Cloud sync');
+  } finally {
+    syncInProgress = false;
+    updateSyncStatus();
+  }
 }
 
 function showToast(msg) {
@@ -545,6 +796,7 @@ function renderDashboard() {
 }
 
 function initDashboardCharts() {
+  if (typeof Chart === 'undefined') return;
   Chart.defaults.font.family = getComputedStyle(document.body).fontFamily;
   const donutCtx = document.getElementById('donutChart');
   if (donutCtx) {
@@ -904,6 +1156,7 @@ function renderReports() {
   `;
 }
 function initReportsCharts() {
+  if (typeof Chart === 'undefined') return;
   Chart.defaults.font.family = getComputedStyle(document.body).fontFamily;
   const pCtx = document.getElementById('repPriority');
   if (pCtx) {
@@ -1174,8 +1427,80 @@ function renderDocuments() {
 }
 
 /* ---------- SETTINGS & ADMIN PRIVILEGES ---------- */
+function saveSupabaseSettings() {
+  const projectUrl = document.getElementById('syncProjectUrl').value.trim().replace(/\/+$/, '');
+  const anonKey = document.getElementById('syncPublicKey').value.trim();
+  if (Boolean(projectUrl) !== Boolean(anonKey)) {
+    return showToast('Enter both the Supabase project URL and public key');
+  }
+  if (projectUrl) {
+    try {
+      const url = new URL(projectUrl);
+      const localHost = url.hostname === 'localhost' || url.hostname === '127.0.0.1';
+      if (url.protocol !== 'https:' && !(localHost && url.protocol === 'http:')) {
+        return showToast('Supabase must use HTTPS, except for localhost');
+      }
+    } catch (error) {
+      return showToast('Enter a valid Supabase project URL');
+    }
+  }
+  localStorage.setItem(SUPABASE_CONFIG_KEY, JSON.stringify({ projectUrl, anonKey }));
+  syncErrorMessage = '';
+  renderCurrentView();
+  showToast(projectUrl ? 'Supabase settings saved on this device' : 'Cloud sync settings cleared');
+  if (navigator.onLine) void flushOutbox();
+}
+
+async function authenticateSupabase(action) {
+  if (!isSecureAppOrigin()) return showToast('Cloud sign-in requires HTTPS or localhost');
+  const config = loadSyncConfig();
+  if (!config.projectUrl || !config.anonKey) return showToast('Save your Supabase project URL and public key first');
+  const email = document.getElementById('syncEmail').value.trim();
+  const password = document.getElementById('syncPassword').value;
+  if (!email || !password) return showToast('Email and password are required');
+  try {
+    const result = await supabaseRequest(
+      action === 'signup' ? '/auth/v1/signup' : '/auth/v1/token?grant_type=password',
+      { method: 'POST', config, body: { email, password } }
+    );
+    const session = result?.session || result;
+    if (!session.access_token || !session.refresh_token || !session.user) {
+      renderCurrentView();
+      showToast('Check your email to confirm your Supabase account, then sign in');
+      return;
+    }
+    session.expires_at = session.expires_at || Math.floor(Date.now() / 1000) + (session.expires_in || 3600);
+    localStorage.setItem(SUPABASE_SESSION_KEY, JSON.stringify(session));
+    document.getElementById('syncPassword').value = '';
+    syncErrorMessage = '';
+    if (!loadOutbox().length && hasWorkspaceData()) queueSync('initial_upload');
+    renderCurrentView();
+    await flushOutbox();
+    showToast(action === 'signup' ? 'Account created and signed in' : 'Signed in to cloud sync');
+  } catch (error) {
+    reportSyncError(error, action === 'signup' ? 'Creating the Supabase account' : 'Signing in');
+    showToast(syncErrorMessage);
+  }
+}
+
+function signOutFromSupabase() {
+  localStorage.removeItem(SUPABASE_SESSION_KEY);
+  syncErrorMessage = '';
+  renderCurrentView();
+  showToast('Signed out; local workspace and pending changes are kept');
+}
+
+function syncNow() {
+  if (!navigator.onLine) return showToast('Offline; changes will sync when you reconnect');
+  if (!loadSyncSession()) return showToast('Sign in to Supabase before syncing');
+  syncErrorMessage = '';
+  void flushOutbox();
+}
+
 function renderSettings() {
   const a = state.admin;
+  const config = loadSyncConfig();
+  const session = loadSyncSession();
   return `
     <div class="page-header">
       <div><h1>Settings & Admin Privileges</h1><p>Configure profile, governance policies, role mode, and offline backups.</p></div>
@@ -1219,6 +1544,47 @@ function renderSettings() {
           <input type="checkbox" id="permConfirm" ${a.requireDeleteConfirm ? 'checked' : ''} onchange="togglePerm('requireDeleteConfirm', this.checked)" />
         </div>
       </div>
+    </div>
+
+    <div class="card" style="margin-bottom:16px;">
+      <div class="card-header"><h3>Offline & Cloud Sync</h3></div>
+      <p id="syncStatus" style="font-size:0.84rem;color:var(--text-muted);margin-bottom:14px;">${escapeAttr(getSyncStatusMessage())}</p>
+      <div class="form-row">
+        <div class="form-group">
+          <label for="syncProjectUrl">Supabase Project URL</label>
+          <input id="syncProjectUrl" class="form-control" type="url" value="${escapeAttr(config.projectUrl)}" placeholder="https://your-project.supabase.co" />
+        </div>
+        <div class="form-group">
+          <label for="syncPublicKey">Supabase Public / Anon Key</label>
+          <input id="syncPublicKey" class="form-control" type="password" value="${escapeAttr(config.anonKey)}" autocomplete="off" placeholder="sb_publishable_… or anon key" />
+        </div>
+      </div>
+      <p style="font-size:0.78rem;color:var(--text-muted);margin-bottom:12px;">Use only the browser-safe public key. Never enter a service-role or private key. Save these settings separately on each device.</p>
+      <div style="display:flex;gap:8px;flex-wrap:wrap;margin-bottom:16px;">
+        <button class="btn" onclick="saveSupabaseSettings()">Save Supabase Settings</button>
+      </div>
+      ${session ? `
+        <p style="font-size:0.84rem;margin-bottom:10px;">Signed in as ${escapeAttr(session.user.email || 'Supabase user')}.</p>
+        <div style="display:flex;gap:8px;flex-wrap:wrap;">
+          <button class="btn btn-primary" onclick="syncNow()">Sync Now</button>
+          <button class="btn" onclick="signOutFromSupabase()">Sign Out</button>
+        </div>
+      ` : `
+        <div class="form-row">
+          <div class="form-group">
+            <label for="syncEmail">Account Email</label>
+            <input id="syncEmail" class="form-control" type="email" autocomplete="username" />
+          </div>
+          <div class="form-group">
+            <label for="syncPassword">Password</label>
+            <input id="syncPassword" class="form-control" type="password" autocomplete="current-password" />
+          </div>
+        </div>
+        <div style="display:flex;gap:8px;flex-wrap:wrap;">
+          <button class="btn btn-primary" onclick="authenticateSupabase('signin')">Sign In</button>
+          <button class="btn" onclick="authenticateSupabase('signup')">Create Account</button>
+        </div>
+      `}
     </div>
 
     <div class="dashboard-grid-2">
@@ -1581,6 +1947,34 @@ function saveDoc() {
   saveState(); closeModal(); renderCurrentView(); showToast('Document added');
 }
 
+function initializeOfflineSupport() {
+  if (!state.lastSyncedAt && hasWorkspaceData() && loadOutbox().length === 0) {
+    queueSync('existing_local_workspace');
+  }
+  window.addEventListener('online', () => {
+    syncErrorMessage = '';
+    showToast('Back online — syncing workspace');
+    void flushOutbox();
+  });
+  window.addEventListener('offline', updateSyncStatus);
+  document.addEventListener('visibilitychange', () => {
+    if (document.visibilityState === 'visible') void flushOutbox();
+  });
+  window.setInterval(() => {
+    if (navigator.onLine) void flushOutbox();
+  }, SYNC_INTERVAL_MS);
+  if ('serviceWorker' in navigator && isSecureAppOrigin()) {
+    window.addEventListener('load', () => {
+      navigator.serviceWorker.register('./sw.js').catch(error => {
+        console.error('Offline app shell registration failed', error);
+        showToast(`Offline cache unavailable: ${error.message}`);
+      });
+    });
+  }
+  updateSyncStatus();
+}
+
 // Init
 renderNav();
 renderCurrentView();
+initializeOfflineSupport();
