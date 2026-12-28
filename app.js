@@ -29,6 +29,7 @@ const DEFAULT_STATE = {
 const NAV_ITEMS = [
   { id: 'dashboard', label: 'Dashboard', icon: '🏠' },
   { id: 'projects', label: 'Projects', icon: '📁' },
+  { id: 'archives', label: 'Archives', icon: '🗄️' },
   { id: 'tasks', label: 'Activities', icon: '📌' },
   { id: 'kanban', label: 'Kanban', icon: '📋' },
   { id: 'calendar', label: 'Calendar', icon: '📅' },
@@ -124,7 +125,9 @@ function renderNav() {
   const nav = document.getElementById('navList');
   nav.innerHTML = NAV_ITEMS.map(item => {
     const badge = item.id === 'projects'
-      ? state.projects.length
+      ? getActiveProjects().length
+      : item.id === 'archives'
+      ? state.projects.filter(p => p.archived).length
       : item.id === 'tasks'
       ? state.tasks.length
       : item.id === 'structures'
@@ -160,6 +163,10 @@ function destroyCharts() {
 function matchQuery(text) {
   if (!searchQuery) return true;
   return String(text || '').toLowerCase().includes(searchQuery);
+}
+
+function getActiveProjects() {
+  return state.projects.filter(p => !p.archived);
 }
 
 function priorityBadge(p) {
@@ -283,6 +290,7 @@ function renderCurrentView() {
   switch (state.activeView) {
     case 'dashboard': root.innerHTML = renderDashboard(); initDashboardCharts(); break;
     case 'projects': root.innerHTML = renderProjects(); break;
+    case 'archives': root.innerHTML = renderArchives(); break;
     case 'tasks': root.innerHTML = renderTasks(); break;
     case 'kanban': root.innerHTML = renderKanbanPage(); break;
     case 'calendar': root.innerHTML = renderCalendar(); break;
@@ -300,7 +308,8 @@ function renderDashboard() {
   const done = state.tasks.filter(t => t.status === 'done').length;
   const pending = state.tasks.filter(t => t.status !== 'done').length;
   const filteredTeam = state.team.filter(m => matchQuery(m.name) || matchQuery(m.role));
-  const filteredProjects = state.projects.filter(p => matchQuery(p.name) || matchQuery(p.structure));
+  const activeProjects = getActiveProjects();
+  const filteredProjects = activeProjects.filter(p => matchQuery(p.name) || matchQuery(p.structure));
   const days = [
     { d: 'Mon', n: 12 }, { d: 'Tue', n: 13 }, { d: 'Wed', n: 14 },
     { d: 'Thu', n: 15 }, { d: 'Fri', n: 16 }, { d: 'Sat', n: 17 }, { d: 'Sun', n: 18 }
@@ -325,7 +334,7 @@ function renderDashboard() {
         <div class="kpi-icon" style="background:#EFF6FF;color:#2563EB;">📁</div>
         <div>
           <div class="kpi-label">Active Projects</div>
-          <div class="kpi-value">${state.projects.length}</div>
+          <div class="kpi-value">${activeProjects.length}</div>
           <div class="kpi-sub">Tracked locally</div>
         </div>
       </div>
@@ -440,7 +449,7 @@ function renderDashboard() {
         <div class="card-header">
           <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
             <h3>Project Timeline</h3>
-            <span class="snapshot-chip">Snapshot: ${state.projects.filter(p => p.progress >= 50).length}/${state.projects.length} on track</span>
+            <span class="snapshot-chip">Snapshot: ${activeProjects.filter(p => p.progress >= 50).length}/${activeProjects.length} on track</span>
           </div>
           <div class="timeline-header-controls">
             <select class="timeline-select" onchange="state.timelineRange=this.value;saveState();renderCurrentView();">
@@ -460,7 +469,7 @@ function renderDashboard() {
           };
           const cfg = ranges[state.timelineRange] || ranges['This Month'];
           const icons = ['🌐', '📱', '🧩', '📣', '📁'];
-          const projects = state.projects;
+          const projects = activeProjects;
           return `
             <div class="timeline-axis">
               <span>Project</span>
@@ -505,7 +514,7 @@ function renderDashboard() {
           <h3>Upcoming Deadlines</h3>
         </div>
         <div class="deadline-list">
-          ${state.projects.slice(0, 4).map((p, idx) => {
+          ${activeProjects.slice(0, 4).map((p, idx) => {
             const cls = ['purple', 'amber', 'rose', 'green'][idx % 4];
             const dateLabel = (p.due || 'TBD').slice(5);
             return `
@@ -633,10 +642,10 @@ function renderKanbanPage() {
 
 /* ---------- PROJECTS ---------- */
 function renderProjects() {
-  const list = state.projects.filter(p => matchQuery(p.name) || matchQuery(p.structure));
+  const list = getActiveProjects().filter(p => matchQuery(p.name) || matchQuery(p.structure));
   return `
     <div class="page-header">
-      <div><h1>Projects</h1><p>Manage active projects, structures, progress, and due dates.</p></div>
+      <div><h1>Projects</h1><p>Set a project to 100% progress, then archive it to keep it available for later.</p></div>
       <button class="btn btn-primary" onclick="openProjectModal()">+ New Project</button>
     </div>
     <div class="cards-grid">
@@ -653,10 +662,39 @@ function renderProjects() {
           </div>
           <div style="display:flex;gap:8px;justify-content:flex-end;">
             <button class="btn btn-sm" onclick="openProjectModal('${p.id}')">Edit</button>
+            ${Number(p.progress) >= 100 ? `<button class="btn btn-sm" onclick="archiveProject('${p.id}')">Archive</button>` : ''}
             ${state.admin.allowDeleteProjects ? `<button class="btn btn-sm btn-danger" onclick="confirmDelete('projects','${p.id}','Project deleted')">Delete</button>` : ''}
           </div>
         </div>
-      `).join('')}
+      `).join('') || '<p style="color:var(--text-muted);">No active projects. Archived projects remain available in Archives.</p>'}
+    </div>
+  `;
+}
+
+function renderArchives() {
+  const list = state.projects.filter(p => p.archived && (matchQuery(p.name) || matchQuery(p.structure)));
+  return `
+    <div class="page-header">
+      <div><h1>Archives</h1><p>Completed projects are kept here so you can retrieve them later.</p></div>
+    </div>
+    <div class="cards-grid">
+      ${list.map(p => `
+        <div class="card">
+          <div class="card-header">
+            <h3>${p.name}</h3>
+            <span class="badge badge-gray">${p.status || 'Completed'}</span>
+          </div>
+          <p style="font-size:0.82rem;color:var(--text-muted);margin-bottom:12px;">Structure: ${p.structure} • Due: ${p.due}</p>
+          <div class="proj-row-top"><span>Progress</span><span>${p.progress}%</span></div>
+          <div class="progress-track" style="margin-bottom:14px;">
+            <div class="progress-fill" style="width:${p.progress}%;background:${p.color};"></div>
+          </div>
+          <div style="display:flex;gap:8px;justify-content:flex-end;">
+            <button class="btn btn-sm btn-primary" onclick="restoreProject('${p.id}')">Restore to Projects</button>
+            ${state.admin.allowDeleteProjects ? `<button class="btn btn-sm btn-danger" onclick="confirmDelete('projects','${p.id}','Project deleted')">Delete</button>` : ''}
+          </div>
+        </div>
+      `).join('') || '<p style="color:var(--text-muted);">No archived projects yet.</p>'}
     </div>
   `;
 }
@@ -1299,12 +1337,13 @@ function openProjectModal(id = null) {
 function saveProject(id) {
   const name = document.getElementById('pName').value.trim();
   if (!name) return showToast('Project name required');
+  const progress = Math.min(100, Math.max(0, Number(document.getElementById('pProg').value) || 0));
   const data = {
     name,
     structure: document.getElementById('pStruct').value,
-    progress: Math.min(100, Math.max(0, Number(document.getElementById('pProg').value) || 0)),
+    progress,
     due: document.getElementById('pDue').value || '2026-02-01',
-    status: 'Active',
+    status: progress >= 100 ? 'Completed' : 'Active',
     color: '#2563EB'
   };
   if (id) {
@@ -1315,6 +1354,31 @@ function saveProject(id) {
     logAudit(`Created project "${name}"`);
   }
   saveState(); closeModal(); renderNav(); renderCurrentView(); showToast('Project saved');
+}
+
+function archiveProject(id) {
+  const project = state.projects.find(p => p.id === id);
+  if (!project || project.archived) return;
+  if (!(Number(project.progress) >= 100)) return showToast('Only completed projects can be archived');
+  project.archived = true;
+  project.status = 'Completed';
+  logAudit(`Archived completed project "${project.name}"`);
+  saveState();
+  renderNav();
+  renderCurrentView();
+  showToast('Project moved to Archives');
+}
+
+function restoreProject(id) {
+  const project = state.projects.find(p => p.id === id);
+  if (!project || !project.archived) return;
+  project.archived = false;
+  project.status = Number(project.progress) >= 100 ? 'Completed' : 'Active';
+  logAudit(`Restored project "${project.name}" from Archives`);
+  saveState();
+  renderNav();
+  renderCurrentView();
+  showToast('Project restored');
 }
 
 function openTaskModal(id = null) {
